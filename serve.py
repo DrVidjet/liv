@@ -10,7 +10,9 @@
 Ответы food.ru кешируются в SQLite, чтобы не дёргать сайт лишний раз.
 """
 import concurrent.futures
+import contextvars
 import functools
+import hashlib
 import html
 import json
 import os
@@ -36,7 +38,32 @@ SKIP_CATEGORIES = {"соусы и маринады", "заготовки", "на
 
 gate = threading.BoundedSemaphore(3)
 workers = concurrent.futures.ThreadPoolExecutor(max_workers=6)
-DB = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/liv-web")) / "recipes.sqlite3"
+
+# Каталог состояния и режим авторизации.
+# AUTH_HEADER пуст — приложение работает как раньше, с одной общей базой.
+# AUTH_HEADER задан — имя пользователя берётся из этого заголовка (его ставит доверенный
+# reverse proxy после входа через Keycloak), и у каждого пользователя своя SQLite.
+STATE = Path(os.environ.get("STATE_DIRECTORY", "/var/lib/liv-web"))
+AUTH_HEADER = os.environ.get("AUTH_HEADER", "").strip()
+USER = contextvars.ContextVar("liv_user", default="")
+_initialized = set()
+_init_lock = threading.Lock()
+
+
+def user_key(raw):
+    """Безопасное имя каталога для пользователя."""
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    key = re.sub(r"[^A-Za-z0-9._@-]+", "_", raw)[:64].strip("._")
+    return key or "user-" + hashlib.sha256(raw.encode()).hexdigest()[:12]
+
+
+def db_file():
+    user = USER.get()
+    if not user:
+        return STATE / "recipes.sqlite3"
+    return STATE / "users" / user / "recipes.sqlite3"
 
 
 # --- food.ru ------------------------------------------------------------------
@@ -159,32 +186,43 @@ def details(url):
 
 @contextmanager
 def database():
-    connection = sqlite3.connect(DB, timeout=8)
+    path = db_file()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    connection = sqlite3.connect(path, timeout=8)
     try:
         with connection:
+            if path not in _initialized:
+                with _init_lock:
+                    if path not in _initialized:
+                        init_store(connection)
+                        _initialized.add(path)
             yield connection
     finally:
         connection.close()
 
 
-def init_store():
-    with database() as db:
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS blocked(name TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS excluded(name TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'all');
-            CREATE TABLE IF NOT EXISTS blocked_urls(url TEXT PRIMARY KEY, name TEXT);
-            CREATE TABLE IF NOT EXISTS migrations(id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS search_cache(query TEXT, page INTEGER, data TEXT, updated INTEGER,
-                                                    PRIMARY KEY(query, page));
-            CREATE TABLE IF NOT EXISTS details_cache(url TEXT PRIMARY KEY, data TEXT, updated INTEGER);
-        """)
-        if "mode" not in [c[1] for c in db.execute("PRAGMA table_info(excluded)")]:
-            db.execute("ALTER TABLE excluded ADD COLUMN mode TEXT NOT NULL DEFAULT 'all'")
-        if not db.execute("SELECT 1 FROM migrations WHERE id='live-search'").fetchone():
-            # Старый накопительный кеш рецептов из первой версии больше не нужен
-            db.execute("DROP TABLE IF EXISTS recipes")
-            db.execute("DROP TABLE IF EXISTS searches")
-            db.execute("INSERT INTO migrations VALUES ('live-search')")
+def init_store(connection=None):
+    if connection is None:
+        with database() as db:
+            init_store(db)
+        return
+    db = connection
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS blocked(name TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS excluded(name TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'all');
+        CREATE TABLE IF NOT EXISTS blocked_urls(url TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE IF NOT EXISTS migrations(id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS search_cache(query TEXT, page INTEGER, data TEXT, updated INTEGER,
+                                                PRIMARY KEY(query, page));
+        CREATE TABLE IF NOT EXISTS details_cache(url TEXT PRIMARY KEY, data TEXT, updated INTEGER);
+    """)
+    if "mode" not in [c[1] for c in db.execute("PRAGMA table_info(excluded)")]:
+        db.execute("ALTER TABLE excluded ADD COLUMN mode TEXT NOT NULL DEFAULT 'all'")
+    if not db.execute("SELECT 1 FROM migrations WHERE id='live-search'").fetchone():
+        # Старый накопительный кеш рецептов из первой версии больше не нужен
+        db.execute("DROP TABLE IF EXISTS recipes")
+        db.execute("DROP TABLE IF EXISTS searches")
+        db.execute("INSERT INTO migrations VALUES ('live-search')")
 
 
 def restrictions():
@@ -624,7 +662,13 @@ class Handler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def identify(self):
+        """Пользователь из заголовка reverse proxy; пусто — общая база."""
+        raw = self.headers.get(AUTH_HEADER, "") if AUTH_HEADER else ""
+        USER.set(user_key(raw))
+
     def do_POST(self):
+        self.identify()
         if self.path not in ("/api/blocked", "/api/excluded"):
             return self.send_error(404)
         origin = self.headers.get("Origin")
@@ -660,6 +704,7 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_error(400)
 
     def do_GET(self):
+        self.identify()
         url = urlsplit(self.path)
         if url.path == "/api/recipe-state":
             return self.send_json(snapshot())
@@ -691,5 +736,9 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     init_store()
+    if AUTH_HEADER:
+        print(f"auth: пользователь из заголовка {AUTH_HEADER}, базы в {STATE}/users/<user>", flush=True)
+    else:
+        print(f"auth: выключена, общая база {STATE}/recipes.sqlite3", flush=True)
     handler = functools.partial(Handler, directory=str(Path(__file__).resolve().parent / "public"))
     ThreadingHTTPServer(("127.0.0.1", int(os.environ.get("PORT", "8080"))), handler).serve_forever()

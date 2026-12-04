@@ -16,7 +16,9 @@ public/guide.html      руководство пользователя (подг
 public/guide/*.webp    скриншоты для руководства
 deploy.sh              деплой на сервер одной командой
 nginx/liv.conf         nginx: наружу на :80, лимит запросов к API
+nginx/liv-auth.conf.example  nginx + oauth2-proxy (вход через Keycloak)
 systemd/liv-web.service  сервис
+.env.example           пример переменных окружения
 tools/guide-shots.mjs  пересъёмка скриншотов для руководства
 ```
 
@@ -33,10 +35,40 @@ STATE_DIRECTORY=./state PORT=8080 python3 serve.py
 
 | Переменная        | По умолчанию      | Что это                                   |
 |-------------------|-------------------|-------------------------------------------|
-| `STATE_DIRECTORY` | `/var/lib/liv-web`| где лежит `recipes.sqlite3` (кеш и списки)|
+| `STATE_DIRECTORY` | `/var/lib/liv-web`| где лежат базы SQLite (кеш и списки)      |
 | `PORT`            | `8080`            | порт                                      |
+| `AUTH_HEADER`     | —                 | заголовок с именем пользователя (см. ниже)|
 
-База создаётся и мигрирует сама при старте.
+Базы создаются и мигрируют сами при первом обращении.
+
+## Пользователи и авторизация
+
+По умолчанию авторизации нет: все работают с одной базой `STATE_DIRECTORY/recipes.sqlite3`,
+как и раньше.
+
+Если задан `AUTH_HEADER`, приложение считает каждый запрос запросом конкретного пользователя:
+имя берётся из этого заголовка, и у каждого пользователя своя SQLite —
+`STATE_DIRECTORY/users/<user>/recipes.sqlite3` (каталог `0700`). Имя очищается до
+`[A-Za-z0-9._@-]`, так что выйти за пределы `users/` нельзя. Без заголовка запрос попадает
+в общую базу.
+
+Заголовок должен ставить только доверенный reverse proxy: сервис слушает `127.0.0.1:8080`,
+наружу его не выставляй. Типовая схема — nginx + [oauth2-proxy](https://oauth2-proxy.github.io/oauth2-proxy/)
+перед Keycloak:
+
+```
+браузер → nginx (:443) → auth_request → oauth2-proxy (:4180) → Keycloak
+                     └→ liv-web (:8080) с заголовком X-Auth-Request-User
+```
+
+- `nginx/liv-auth.conf.example` — готовый пример vhost.
+- `AUTH_HEADER=X-Auth-Request-User` кладётся в `/etc/liv/liv.env`, юнит читает его
+  через `EnvironmentFile=-/etc/liv/liv.env`.
+- oauth2-proxy запускается с `--provider=keycloak-oidc`, `--set-xauthrequest=true` и
+  `--allowed-groups=<группа>`; клиент и роль создаются в Keycloak.
+
+Так личные списки «Что исключить» и «Не предлагать» у каждого свои, а кеш food.ru
+не смешивается между пользователями.
 
 ## Как подбирается меню
 
